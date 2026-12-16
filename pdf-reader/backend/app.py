@@ -16,6 +16,9 @@ SAMPLE_SIZE = 1024 * 1024
 DEFAULT_MOBILE_ZOOM_PERCENT = 200
 MIN_MOBILE_ZOOM_PERCENT = 100
 MAX_MOBILE_ZOOM_PERCENT = 500
+PLATFORMS = ("desktop", "mobile")
+ZOOM_PRESETS = ("page-width", "page-fit", "auto")
+MAX_ZOOM_RATIO = 20.0
 
 
 def utc_timestamp() -> str:
@@ -59,6 +62,16 @@ class LibraryStore:
                     anchor_x REAL NOT NULL,
                     anchor_y REAL NOT NULL,
                     updated_at TEXT NOT NULL,
+                    FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS document_zooms (
+                    document_id TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    ratio REAL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (document_id, platform),
                     FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
                 );
 
@@ -266,17 +279,34 @@ class LibraryStore:
                 """,
                 (document_id,),
             ).fetchone()
+            zoom_rows = connection.execute(
+                "SELECT platform, mode, ratio FROM document_zooms WHERE document_id = ?",
+                (document_id,),
+            ).fetchall()
         if row is None:
             return None
+        zooms: dict[str, Any] = dict.fromkeys(PLATFORMS)
+        for zoom_row in zoom_rows:
+            zooms[zoom_row["platform"]] = {
+                "mode": zoom_row["mode"],
+                "ratio": zoom_row["ratio"],
+            }
         return {
             "pageNumber": row["page_number"],
             "anchorX": row["anchor_x"],
             "anchorY": row["anchor_y"],
             "updatedAt": row["updated_at"],
+            "zooms": zooms,
         }
 
     def save_reading_state(
-        self, document_id: str, page_number: int, anchor_x: float, anchor_y: float
+        self,
+        document_id: str,
+        page_number: int,
+        anchor_x: float,
+        anchor_y: float,
+        platform: str | None = None,
+        zoom: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self.require_document(document_id)
         updated_at = utc_timestamp()
@@ -294,12 +324,20 @@ class LibraryStore:
                 """,
                 (document_id, page_number, anchor_x, anchor_y, updated_at),
             )
-        return {
-            "pageNumber": page_number,
-            "anchorX": anchor_x,
-            "anchorY": anchor_y,
-            "updatedAt": updated_at,
-        }
+            if platform is not None and zoom is not None:
+                connection.execute(
+                    """
+                    INSERT INTO document_zooms (
+                        document_id, platform, mode, ratio, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(document_id, platform) DO UPDATE SET
+                        mode = excluded.mode,
+                        ratio = excluded.ratio,
+                        updated_at = excluded.updated_at
+                    """,
+                    (document_id, platform, zoom["mode"], zoom["ratio"], updated_at),
+                )
+        return self.get_reading_state(document_id)
 
     def set_current_document(self, document_id: str | None) -> None:
         if document_id is not None:
@@ -359,6 +397,23 @@ class LibraryStore:
             if current_document_id
             else None,
         }
+
+
+def parse_zoom(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        abort(400, description="zoom must be a JSON object")
+    mode = value.get("mode")
+    if mode in ZOOM_PRESETS:
+        return {"mode": mode, "ratio": None}
+    if mode != "custom":
+        abort(400, description="Unknown zoom mode")
+    ratio = value.get("ratio")
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+        abort(400, description="ratio must be a number")
+    # The chained comparison also rejects NaN and infinity.
+    if not 0 < ratio <= MAX_ZOOM_RATIO:
+        abort(400, description=f"ratio must be above 0 and at most {MAX_ZOOM_RATIO}")
+    return {"mode": mode, "ratio": float(ratio)}
 
 
 def create_app(test_config: dict[str, Any] | None = None) -> Flask:
@@ -467,8 +522,22 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         if not 0 <= float(anchor_x) <= 1 or not 0 <= float(anchor_y) <= 1:
             abort(400, description="Reading anchors must be between 0 and 1")
 
+        platform = payload.get("platform")
+        if platform is not None and platform not in PLATFORMS:
+            abort(400, description="platform must be desktop or mobile")
+        zoom = payload.get("zoom")
+        if zoom is not None:
+            if platform is None:
+                abort(400, description="zoom requires a platform")
+            zoom = parse_zoom(zoom)
+
         state = store.save_reading_state(
-            document_id, page_number, float(anchor_x), float(anchor_y)
+            document_id,
+            page_number,
+            float(anchor_x),
+            float(anchor_y),
+            platform,
+            zoom,
         )
         return jsonify({"state": state})
 

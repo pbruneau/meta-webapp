@@ -115,9 +115,9 @@ and [find path](frontend/app.js#L943-L960).
 The library page exposes one global mobile opening zoom from 100 to 500 percent.
 It defaults to 200 percent of PDF.js Page Width and is stored in the shared
 `settings` table. Android and Apple mobile clients first calculate Page Width,
-then multiply that scale by the configured percentage. Desktop clients continue
-to open at Page Width. Manual toolbar and pinch zoom remain available after the
-document opens.
+then multiply that scale by the configured percentage. Desktop clients open at
+Page Width. These are the platform defaults, used until a document is zoomed
+manually on that platform (toolbar, scale selector, pinch, or trackpad).
 
 ### 4. Saving and restoring reading position
 
@@ -132,11 +132,31 @@ The persisted state is a page number plus a normalized point on that page:
 ```
 
 The anchor corresponds to the horizontal center and 25 percent of the viewer
-height. [`capturePosition()`](frontend/app.js#L631-L680) selects the page crossing
+height.
+
+Each document also has one saved zoom per platform (`desktop` and `mobile`),
+sent along with the position once the zoom has been changed manually:
+
+```json
+{
+  "pageNumber": 37,
+  "anchorX": 0.5,
+  "anchorY": 0.62,
+  "platform": "desktop",
+  "zoom": { "mode": "custom", "ratio": 1.5 }
+}
+```
+
+`mode` is `page-width`, `page-fit`, `auto`, or `custom`. A custom zoom is stored
+as a `ratio` to the Page Width of the first page, so that it follows the window or
+screen size. A platform without a saved zoom uses its default, whatever was
+saved on the other one. The position is shared by both platforms.
+
+[`capturePosition()`](frontend/app.js#L631-L680) selects the page crossing
 that viewport point, or the nearest page, and converts the point into page-relative
 coordinates between 0 and 1. [`restorePosition()`](frontend/app.js#L587-L623)
-restores Page Width on desktop or the configured Page Width multiplier on mobile,
-selects the saved page, waits for rendering, then scrolls the normalized point
+applies the saved zoom of the platform (or the platform default), selects the
+saved page, waits for rendering, then scrolls the normalized point
 back under the viewport anchor.
 
 Writes are debounced for 900 ms. A single-slot save queue coalesces rapid scroll
@@ -168,6 +188,7 @@ can exist while the service is running.
 | --- | --- | --- |
 | `documents` | Current library index | `id`, `fingerprint`, unique `relative_path`, `size`, `modified_ns`, timestamps |
 | `reading_states` | One position per document | `document_id`, `page_number`, `anchor_x`, `anchor_y`, `updated_at` |
+| `document_zooms` | At most one zoom per PDF and platform | `document_id`, `platform`, `mode`, `ratio`, `updated_at` |
 | `settings` | Global application state | key/value rows for `current_document_id` and `mobile_zoom_percent` |
 
 Connections enable foreign keys, wait up to 30 seconds for locks, and use WAL
@@ -186,13 +207,14 @@ All JSON API responses set `Cache-Control: no-store`. API `HTTPException`s becom
 | `GET /pdf-reader/api/state` | Rescan and return the global current document ID, reading state, and mobile zoom |
 | `PUT /pdf-reader/api/current-document` | Set a valid document ID or `null` |
 | `PUT /pdf-reader/api/settings/mobile-zoom` | Validate and store the global `percent` from 100 through 500 |
-| `GET /pdf-reader/api/documents/:id/state` | Return `{ "state": null }` or the saved state |
-| `PUT /pdf-reader/api/documents/:id/state` | Validate and upsert `pageNumber`, `anchorX`, and `anchorY` |
+| `GET /pdf-reader/api/documents/:id/state` | Return `{ "state": null }` or the saved state, including `zooms.desktop` and `zooms.mobile` |
+| `PUT /pdf-reader/api/documents/:id/state` | Validate and upsert `pageNumber`, `anchorX`, `anchorY`, and optionally the `zoom` of one `platform` |
 | `GET /pdf-reader/content/:id` | Serve a validated in-library PDF with conditional and Range support; `?download=1` serves it as an attachment |
 | `GET /pdf-reader/` | Serve `index.html` |
 | `GET /pdf-reader/:asset` | Serve frontend and vendored PDF.js assets |
 
-The backend validates `pageNumber >= 1`, both anchors in `[0, 1]`, and an integer
+The backend validates `pageNumber >= 1`, both anchors in `[0, 1]`, a known
+`platform` and zoom `mode`, a custom `ratio` in `(0, 20]`, and an integer
 mobile zoom from 100 through 500. It does not parse PDFs, so it cannot validate
 the upper page bound. The client clamps a saved page to the loaded PDF's actual
 page count.
@@ -290,6 +312,8 @@ Flask itself performs no authentication or authorization.
 - HTTP byte-range support for PDF content.
 - Basic reading-state validation.
 - Global mobile zoom defaults, validation, update, and restart persistence.
+- Per-platform document zoom round trip, validation, rename, and restart
+  persistence.
 
 Not covered:
 
@@ -314,7 +338,7 @@ Not covered:
 | Rename state attaches unexpectedly | Rename matching uses sampled content fingerprints. Multiple identical missing files can make rename association ambiguous. |
 | Replaced content is stale or keeps identity | Unchanged path, size, and `mtime_ns` bypass fingerprinting. Large-file fingerprints sample only three regions. PDF responses are privately cacheable for one hour. |
 | Direct `?document=<id>` navigation opens an unexpected view | Initial loading ignores the query parameter and follows the server's current document, or opens the library when none is current. The query parameter is only consumed during `popstate`, so stable deep links are not implemented. |
-| A manually selected zoom is lost during restoration | Only page and normalized position persist. Restore selects Page Width on desktop and the global mobile opening zoom on supported mobile clients. |
+| Changing the mobile zoom setting has no effect on a PDF | The PDF has a saved mobile zoom, which takes precedence over the global default. |
 | Search misses visible words | Search uses the PDF text layer. Image-only scans have no OCR. |
 | Database startup fails or stalls | UID 1000 needs write access to the data directory. SQLite waits up to 30 seconds for a lock. WAL sidecar handling matters during manual backups. |
 | A public health probe receives `302` | Open mode authenticates the API as well as the UI. Use the container health status, a direct internal request, or an authenticated external monitor. |

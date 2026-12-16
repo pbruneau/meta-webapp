@@ -18,6 +18,9 @@ const MAX_READER_SCALE = 5;
 const DEFAULT_MOBILE_ZOOM_PERCENT = 200;
 const MIN_MOBILE_ZOOM_PERCENT = 100;
 const MAX_MOBILE_ZOOM_PERCENT = 500;
+const PRESET_SCALE_MODES = ["page-width", "page-fit", "auto"];
+const MAX_ZOOM_RATIO = 20;
+const PLATFORM = isMobilePlatform() ? "mobile" : "desktop";
 
 const elements = {
   appLoading: document.getElementById("appLoading"),
@@ -100,6 +103,11 @@ let wheelUnusedFactor = 1;
 let touchUnusedFactor = 1;
 let touchPinch = null;
 let mobileZoomPercent = DEFAULT_MOBILE_ZOOM_PERCENT;
+// Saved zoom of the current document on this platform; null means platform default.
+let documentZoom = null;
+let zoomChanged = false;
+// PDF.js scale matching Page Width in the current layout; null when unknown.
+let pageWidthScale = null;
 
 
 async function api(path, options = {}) {
@@ -478,6 +486,9 @@ async function disposeCurrentDocument() {
   restoringPosition = false;
   lastKnownUpdate = null;
   lastLocalPosition = null;
+  documentZoom = null;
+  zoomChanged = false;
+  pageWidthScale = null;
 
   if (loadingTask) {
     try {
@@ -508,11 +519,11 @@ async function openDocument(documentRecord, { updateHistory = true } = {}) {
         `/pdf-reader/?document=${encodeURIComponent(documentRecord.id)}`
       );
     }
-    if (isMobilePlatform()) {
+    if (PLATFORM === "mobile" || pageWidthScale === null) {
       if (lastLocalPosition) {
         await restorePosition(lastLocalPosition);
       } else {
-        await applyOpeningScale();
+        await applyZoom(documentZoom);
       }
     }
     await synchronizeVisibleTab();
@@ -577,6 +588,8 @@ async function openDocument(documentRecord, { updateHistory = true } = {}) {
     updatedAt: null,
   };
   lastKnownUpdate = pendingRestore.updatedAt;
+  documentZoom = pendingRestore.zooms?.[PLATFORM] ?? null;
+  zoomChanged = false;
   elements.pageNumber.max = String(pdfDocument.numPages);
   elements.pageCount.textContent = `/ ${pdfDocument.numPages}`;
 
@@ -614,19 +627,69 @@ function isMobilePlatform() {
 }
 
 
-async function applyOpeningScale() {
+// Measured against the first page, so that saved ratios do not depend on which
+// page is current in documents with mixed page sizes.
+function measurePageWidthScale() {
+  const firstPage = pdfViewer.getPageView(0);
+  const currentPage = pdfViewer.getPageView(pdfViewer.currentPageNumber - 1);
+  return (pdfViewer.currentScale * currentPage.width) / firstPage.width;
+}
+
+
+async function applyZoom(zoom) {
   pdfViewer.currentScaleValue = "page-width";
   await waitForAnimationFrames(2);
-  if (!isMobilePlatform()) {
+  if (elements.readerView.hidden) {
+    // Page Width cannot be measured without a layout; reopening applies the zoom.
+    pageWidthScale = null;
     return;
   }
-  const targetScale = clamp(
-    pdfViewer.currentScale * (mobileZoomPercent / 100),
-    MIN_READER_SCALE,
-    MAX_READER_SCALE
-  );
+  pageWidthScale = measurePageWidthScale();
+
+  if (PRESET_SCALE_MODES.includes(zoom?.mode)) {
+    if (zoom.mode !== "page-width") {
+      pdfViewer.currentScaleValue = zoom.mode;
+      await waitForAnimationFrames(2);
+    }
+    return;
+  }
+  if (!zoom && PLATFORM === "desktop") {
+    return;
+  }
+  const ratio = zoom ? zoom.ratio : mobileZoomPercent / 100;
+  const targetScale = clamp(pageWidthScale * ratio, MIN_READER_SCALE, MAX_READER_SCALE);
   pdfViewer.currentScaleValue = String(Math.round(targetScale * 100) / 100);
   await waitForAnimationFrames(2);
+}
+
+
+function currentZoom() {
+  const scaleValue = pdfViewer.currentScaleValue;
+  if (PRESET_SCALE_MODES.includes(scaleValue)) {
+    return { mode: scaleValue };
+  }
+  const ratio = Math.min(MAX_ZOOM_RATIO, pdfViewer.currentScale / pageWidthScale);
+  return { mode: "custom", ratio: Math.round(ratio * 10000) / 10000 };
+}
+
+
+// Only explicit zoom changes are recorded, which keeps documents on the platform
+// default until zoomed and avoids rounding drift across restores.
+function syncDocumentZoom() {
+  if (zoomChanged && pageWidthScale > 0) {
+    documentZoom = currentZoom();
+    zoomChanged = false;
+  }
+}
+
+
+function buildStatePayload(position) {
+  syncDocumentZoom();
+  const payload = { ...position, platform: PLATFORM };
+  if (documentZoom) {
+    payload.zoom = documentZoom;
+  }
+  return payload;
 }
 
 
@@ -636,7 +699,7 @@ async function restorePosition(state) {
   }
   restoringPosition = true;
   clearTimeout(saveTimer);
-  await applyOpeningScale();
+  await applyZoom(documentZoom);
   const pageNumber = Math.min(pdfDocument.numPages, Math.max(1, state.pageNumber || 1));
   pdfViewer.currentPageNumber = pageNumber;
   await waitForAnimationFrames(3);
@@ -743,17 +806,17 @@ function queueCapturedPosition(delay = SAVE_DELAY_MS) {
     saveTimer = null;
     const position = capturePosition();
     if (position) {
-      enqueueSave(position);
+      enqueueSave(buildStatePayload(position));
     }
   }, delay);
 }
 
 
-function enqueueSave(position) {
+function enqueueSave(payload) {
   if (!currentDocument) {
     return;
   }
-  pendingSave = { documentId: currentDocument.id, position };
+  pendingSave = { documentId: currentDocument.id, payload };
   if (!saveLoop) {
     saveLoop = runSaveLoop();
   }
@@ -767,7 +830,7 @@ async function runSaveLoop() {
     try {
       const payload = await api(`/documents/${save.documentId}/state`, {
         method: "PUT",
-        body: JSON.stringify(save.position),
+        body: JSON.stringify(save.payload),
       });
       lastKnownUpdate = payload.state.updatedAt;
       const documentRecord = documents.find((item) => item.id === save.documentId);
@@ -788,7 +851,7 @@ async function flushCapturedPosition() {
   saveTimer = null;
   const position = capturePosition();
   if (position) {
-    enqueueSave(position);
+    enqueueSave(buildStatePayload(position));
   }
   if (saveLoop) {
     await saveLoop;
@@ -806,7 +869,7 @@ function saveForPageExit() {
   fetch(`${API_ROOT}/documents/${currentDocument.id}/state`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(position),
+    body: JSON.stringify(buildStatePayload(position)),
     keepalive: true,
   }).catch(() => {});
 }
@@ -821,6 +884,8 @@ async function synchronizeVisibleTab() {
     const remote = payload.state;
     if (remote?.updatedAt && remote.updatedAt !== lastKnownUpdate) {
       lastKnownUpdate = remote.updatedAt;
+      documentZoom = remote.zooms?.[PLATFORM] ?? null;
+      zoomChanged = false;
       await restorePosition(remote);
     }
   } catch (error) {
@@ -1017,6 +1082,7 @@ function setCustomScale(multiplier) {
   );
   pdfViewer.currentScaleValue = String(Math.round(scale * 100) / 100);
   elements.scaleMode.value = "custom";
+  zoomChanged = true;
   queueCapturedPosition(250);
 }
 
@@ -1061,6 +1127,7 @@ function applyGestureScale(scaleFactor, origin) {
     origin,
   });
   elements.scaleMode.value = "custom";
+  zoomChanged = true;
   queueCapturedPosition(ZOOM_DRAWING_DELAY_MS + 100);
 }
 
@@ -1143,7 +1210,7 @@ eventBus.on("pagesinit", async () => {
     pendingRestore = null;
     await restorePosition(restore);
   } else {
-    await applyOpeningScale();
+    await applyZoom(documentZoom);
     elements.readerLoading.hidden = true;
   }
 });
@@ -1164,8 +1231,10 @@ eventBus.on("updateviewarea", () => {
 });
 
 eventBus.on("scalechanging", ({ presetValue }) => {
-  const knownModes = ["page-width", "page-fit", "auto"];
-  elements.scaleMode.value = knownModes.includes(presetValue) ? presetValue : "custom";
+  elements.scaleMode.value = PRESET_SCALE_MODES.includes(presetValue) ? presetValue : "custom";
+  if (presetValue === "page-width" && !elements.readerView.hidden) {
+    pageWidthScale = measurePageWidthScale();
+  }
 });
 
 eventBus.on("updatefindmatchescount", ({ matchesCount }) => {
@@ -1265,6 +1334,7 @@ elements.pageNumber.addEventListener("keydown", (event) => {
 elements.scaleMode.addEventListener("change", () => {
   if (elements.scaleMode.value !== "custom") {
     pdfViewer.currentScaleValue = elements.scaleMode.value;
+    zoomChanged = true;
     queueCapturedPosition(250);
   }
 });
@@ -1295,6 +1365,12 @@ window.addEventListener("resize", () => {
   if (!pdfDocument || pendingRestore || restoringPosition) {
     return;
   }
+  // Record a pending zoom change against the Page Width of the previous layout.
+  syncDocumentZoom();
+  if (elements.readerView.hidden) {
+    pageWidthScale = null;
+    return;
+  }
   const position = lastLocalPosition || capturePosition();
   if (!position) {
     return;
@@ -1323,6 +1399,9 @@ window.addEventListener("popstate", async () => {
   } else if (documentRecord) {
     elements.libraryView.hidden = true;
     elements.readerView.hidden = false;
+    if (pageWidthScale === null && lastLocalPosition) {
+      await restorePosition(lastLocalPosition);
+    }
   }
 });
 

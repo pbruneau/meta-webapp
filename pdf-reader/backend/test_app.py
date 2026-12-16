@@ -222,6 +222,105 @@ class PdfReaderApiTest(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 400)
 
+    def save_state(self, document_id, **fields):
+        payload = {"pageNumber": 3, "anchorX": 0.5, "anchorY": 0.2, **fields}
+        return self.client.put(
+            f"/pdf-reader/api/documents/{document_id}/state", json=payload
+        )
+
+    def get_zooms(self, document_id, client=None):
+        response = (client or self.client).get(
+            f"/pdf-reader/api/documents/{document_id}/state"
+        )
+        return response.get_json()["state"]["zooms"]
+
+    def test_zoom_is_saved_per_platform(self):
+        document = self.create_document()
+        self.client.put(
+            "/pdf-reader/api/current-document",
+            json={"documentId": document["id"]},
+        )
+        response = self.save_state(document["id"])
+        self.assertEqual(
+            response.get_json()["state"]["zooms"],
+            {"desktop": None, "mobile": None},
+        )
+
+        response = self.save_state(
+            document["id"],
+            platform="desktop",
+            zoom={"mode": "custom", "ratio": 1.5},
+        )
+        self.assertEqual(response.status_code, 200)
+        response = self.save_state(
+            document["id"],
+            platform="mobile",
+            zoom={"mode": "page-fit", "ratio": 3},
+        )
+        self.assertEqual(response.status_code, 200)
+
+        expected = {
+            "desktop": {"mode": "custom", "ratio": 1.5},
+            "mobile": {"mode": "page-fit", "ratio": None},
+        }
+        self.assertEqual(response.get_json()["state"]["zooms"], expected)
+        self.assertEqual(self.get_zooms(document["id"]), expected)
+        response = self.client.get("/pdf-reader/api/state")
+        self.assertEqual(response.get_json()["readingState"]["zooms"], expected)
+
+        self.save_state(document["id"])
+        self.save_state(document["id"], platform="desktop")
+        self.assertEqual(self.get_zooms(document["id"]), expected)
+
+    def test_zoom_survives_restart_and_rename(self):
+        document = self.create_document("Issue 1.pdf")
+        zoom = {"mode": "custom", "ratio": 2.25}
+        response = self.save_state(document["id"], platform="mobile", zoom=zoom)
+        self.assertEqual(response.status_code, 200)
+
+        (self.library / "Issue 1.pdf").rename(self.library / "Renamed.pdf")
+        restarted_app = create_app(
+            {
+                "TESTING": True,
+                "LIBRARY_ROOT": str(self.library),
+                "DATABASE_PATH": str(self.database),
+                "STATIC_ROOT": str(
+                    Path(__file__).resolve().parent.parent / "frontend"
+                ),
+            }
+        )
+        restarted_client = restarted_app.test_client()
+        response = restarted_client.get("/pdf-reader/api/library")
+        self.assertEqual(response.get_json()["documents"][0]["id"], document["id"])
+        self.assertEqual(
+            self.get_zooms(document["id"], restarted_client)["mobile"], zoom
+        )
+
+    def test_zoom_validation(self):
+        document = self.create_document()
+        custom = lambda ratio: {
+            "platform": "desktop",
+            "zoom": {"mode": "custom", "ratio": ratio},
+        }
+        invalid_fields = [
+            {"platform": "tablet"},
+            {"zoom": {"mode": "page-width"}},
+            {"platform": "desktop", "zoom": "page-width"},
+            {"platform": "desktop", "zoom": {"mode": "huge"}},
+            {"platform": "desktop", "zoom": {"mode": "custom"}},
+            custom(True),
+            custom(0),
+            custom(-1),
+            custom(21),
+            custom("2"),
+            custom(float("nan")),
+            custom(float("inf")),
+        ]
+        for fields in invalid_fields:
+            with self.subTest(fields=fields):
+                response = self.save_state(document["id"], **fields)
+                self.assertEqual(response.status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main()
