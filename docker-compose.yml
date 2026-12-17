@@ -134,7 +134,8 @@ services:
       - DATABASE_PATH=/data/pdf-reader.sqlite3
       - STATIC_ROOT=/app/static
     volumes:
-      - ./filebrowser/data/Magazines:/library:ro
+      # Read-write: highlights and comments are saved into the PDF files.
+      - ./filebrowser/data/Magazines:/library
       - ./pdf-reader/data:/data
     expose:
       - "8000"

@@ -117,6 +117,7 @@
           <div class="sidebar-tabs" role="tablist" aria-label="Document navigation">
             <button id="thumbnailsTab" class="sidebar-tab active" type="button" role="tab" aria-selected="true">Pages</button>
             <button id="outlineTab" class="sidebar-tab" type="button" role="tab" aria-selected="false">Outline</button>
+            <button id="commentsTab" class="sidebar-tab" type="button" role="tab" aria-selected="false">Comments</button>
           </div>
           <div id="thumbnailPanel" class="sidebar-panel" role="tabpanel">
             <div id="thumbnailView"></div>
@@ -124,12 +125,29 @@
           <div id="outlinePanel" class="sidebar-panel" role="tabpanel" hidden>
             <div id="outlineView" class="outline-view"></div>
           </div>
+          <div id="commentsPanel" class="sidebar-panel" role="tabpanel" hidden>
+            <div id="commentsView" class="comments-view"></div>
+          </div>
         </aside>
         <button id="sidebarScrim" class="sidebar-scrim" type="button" aria-label="Close contents" hidden></button>
         <div class="viewer-shell">
           <div id="viewerContainer" tabindex="0">
             <div id="viewer" class="pdfViewer"></div>
+            <button id="commentSelectionButton" class="comment-selection-button" type="button" hidden>Comment</button>
           </div>
+          <form id="commentForm" class="comment-form" aria-labelledby="commentFormTitle" hidden>
+            <strong id="commentFormTitle">New comment</strong>
+            <blockquote id="commentQuote" class="comment-quote"></blockquote>
+            <label>
+              <span class="visually-hidden">Comment</span>
+              <textarea id="commentInput" rows="4" maxlength="10000" placeholder="Comment (optional)"></textarea>
+            </label>
+            <div class="comment-form-actions">
+              <button id="commentDelete" class="toolbar-button comment-delete" type="button">Delete</button>
+              <button id="commentCancel" class="toolbar-button" type="button">Cancel</button>
+              <button id="commentSave" class="toolbar-button comment-save" type="submit">Save</button>
+            </div>
+          </form>
           <div id="readerLoading" class="reader-loading" hidden>
             <div class="spinner" aria-hidden="true"></div>
             <p id="readerLoadingText">Opening magazine</p>

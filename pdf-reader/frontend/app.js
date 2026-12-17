@@ -5,6 +5,11 @@ import {
   PDFLinkService,
   PDFViewer,
 } from "/pdf-reader/vendor/pdfjs/web/pdf_viewer.mjs";
+import {
+  collectHighlights,
+  rectsToQuadPoints,
+  snapshotSelection,
+} from "/pdf-reader/annotations.js";
 
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = "/pdf-reader/vendor/pdfjs/build/pdf.worker.mjs";
@@ -20,6 +25,8 @@ const MIN_MOBILE_ZOOM_PERCENT = 100;
 const MAX_MOBILE_ZOOM_PERCENT = 500;
 const PRESET_SCALE_MODES = ["page-width", "page-fit", "auto"];
 const MAX_ZOOM_RATIO = 20;
+const SELECTION_DELAY_MS = 150;
+const CONFIRM_TIMEOUT_MS = 3000;
 const PLATFORM = isMobilePlatform() ? "mobile" : "desktop";
 
 const elements = {
@@ -48,6 +55,17 @@ const elements = {
   thumbnailPanel: document.getElementById("thumbnailPanel"),
   outlinePanel: document.getElementById("outlinePanel"),
   outlineView: document.getElementById("outlineView"),
+  commentsTab: document.getElementById("commentsTab"),
+  commentsPanel: document.getElementById("commentsPanel"),
+  commentsView: document.getElementById("commentsView"),
+  commentSelectionButton: document.getElementById("commentSelectionButton"),
+  commentForm: document.getElementById("commentForm"),
+  commentFormTitle: document.getElementById("commentFormTitle"),
+  commentQuote: document.getElementById("commentQuote"),
+  commentInput: document.getElementById("commentInput"),
+  commentDelete: document.getElementById("commentDelete"),
+  commentCancel: document.getElementById("commentCancel"),
+  commentSave: document.getElementById("commentSave"),
   readerTitle: document.getElementById("readerTitle"),
   previousPage: document.getElementById("previousPage"),
   nextPage: document.getElementById("nextPage"),
@@ -108,6 +126,19 @@ let documentZoom = null;
 let zoomChanged = false;
 // PDF.js scale matching Page Width in the current layout; null when unknown.
 let pageWidthScale = null;
+// File version of the loaded PDF, sent with every annotation change.
+let loadedVersion = null;
+// Page Width scale to keep across a reload that follows an annotation change.
+let reloadPageWidthScale = null;
+let selectionTimer = null;
+let selectionSnapshot = null;
+let selectionButtonPressed = false;
+let multiPageNotified = false;
+// The highlight being written in the comment form, or null when it is closed.
+let commentDraft = null;
+let commentBusy = false;
+// Document generation for which the comment list has been built.
+let commentsGeneration = null;
 
 
 async function api(path, options = {}) {
@@ -127,7 +158,9 @@ async function api(path, options = {}) {
     } catch (_error) {
       // The status message remains sufficient when no JSON body is available.
     }
-    throw new Error(message);
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
   }
 
   return response.json();
@@ -438,6 +471,8 @@ function showLibrary({ updateHistory = true } = {}) {
   elements.readerView.hidden = true;
   elements.libraryView.hidden = false;
   closeSidebar();
+  closeCommentForm();
+  hideSelectionButton();
   if (updateHistory) {
     window.history.pushState({ view: "library" }, "", "/pdf-reader/");
   }
@@ -478,10 +513,12 @@ async function closeCurrentDocument() {
 }
 
 
-async function disposeCurrentDocument() {
+async function disposeCurrentDocument({ savePosition = true } = {}) {
   clearTimeout(saveTimer);
   saveTimer = null;
-  await flushCapturedPosition();
+  if (savePosition) {
+    await flushCapturedPosition();
+  }
   pendingRestore = null;
   restoringPosition = false;
   lastKnownUpdate = null;
@@ -489,6 +526,9 @@ async function disposeCurrentDocument() {
   documentZoom = null;
   zoomChanged = false;
   pageWidthScale = null;
+  loadedVersion = null;
+  reloadPageWidthScale = null;
+  hideSelectionButton();
 
   if (loadingTask) {
     try {
@@ -505,11 +545,16 @@ async function disposeCurrentDocument() {
   thumbnailObserver = null;
   elements.thumbnailView.replaceChildren();
   elements.outlineView.replaceChildren();
+  commentsGeneration = null;
+  elements.commentsView.replaceChildren();
 }
 
 
-async function openDocument(documentRecord, { updateHistory = true } = {}) {
-  if (currentDocument?.id === documentRecord.id && pdfDocument) {
+async function openDocument(
+  documentRecord,
+  { updateHistory = true, reload = false, savePosition = true } = {}
+) {
+  if (!reload && currentDocument?.id === documentRecord.id && pdfDocument) {
     elements.libraryView.hidden = true;
     elements.readerView.hidden = false;
     if (updateHistory) {
@@ -530,13 +575,18 @@ async function openDocument(documentRecord, { updateHistory = true } = {}) {
     return;
   }
   const generation = ++documentGeneration;
-  await disposeCurrentDocument();
+  if (!reload) {
+    closeCommentForm();
+  }
+  // Saved zooms are relative to Page Width, which an open sidebar would narrow.
+  const keptPageWidthScale = reload ? pageWidthScale : null;
+  await disposeCurrentDocument({ savePosition });
 
   currentDocument = documentRecord;
   elements.libraryView.hidden = true;
   elements.readerView.hidden = false;
   elements.readerLoading.hidden = false;
-  elements.readerLoadingText.textContent = "Opening magazine";
+  elements.readerLoadingText.textContent = reload ? "Updating comments" : "Opening magazine";
   elements.readerTitle.textContent = documentDisplayName(documentRecord);
   elements.readerTitle.title = documentRecord.path;
   const contentUrl = `/pdf-reader/content/${encodeURIComponent(documentRecord.id)}`;
@@ -544,7 +594,9 @@ async function openDocument(documentRecord, { updateHistory = true } = {}) {
   elements.downloadDocument.download = documentRecord.name;
   elements.pageNumber.value = "1";
   elements.pageCount.textContent = "/ 0";
-  elements.findInput.value = "";
+  if (!reload) {
+    elements.findInput.value = "";
+  }
   elements.findStatus.textContent = "";
   elements.scaleMode.value = "page-width";
 
@@ -556,14 +608,23 @@ async function openDocument(documentRecord, { updateHistory = true } = {}) {
     );
   }
 
-  const stateRequest = api(`/documents/${documentRecord.id}/state`);
   const currentRequest = api("/current-document", {
     method: "PUT",
     body: JSON.stringify({ documentId: documentRecord.id }),
   });
+  // Awaited below; this prevents an unhandled rejection if the state request fails.
+  currentRequest.catch(() => {});
+
+  // The state comes first: its version keeps a stale cached PDF from being used.
+  const statePayload = await api(`/documents/${documentRecord.id}/state`);
+  if (generation !== documentGeneration) {
+    return;
+  }
+  const version = encodeURIComponent(statePayload.documentVersion);
+  elements.downloadDocument.href = `${contentUrl}?v=${version}&download=1`;
 
   loadingTask = pdfjsLib.getDocument({
-    url: contentUrl,
+    url: `${contentUrl}?v=${version}`,
     cMapUrl: "/pdf-reader/vendor/pdfjs/cmaps/",
     cMapPacked: true,
     iccUrl: "/pdf-reader/vendor/pdfjs/iccs/",
@@ -571,16 +632,14 @@ async function openDocument(documentRecord, { updateHistory = true } = {}) {
     wasmUrl: "/pdf-reader/vendor/pdfjs/wasm/",
   });
 
-  const [statePayload, loadedDocument] = await Promise.all([
-    stateRequest,
-    loadingTask.promise,
-    currentRequest,
-  ]);
+  const [loadedDocument] = await Promise.all([loadingTask.promise, currentRequest]);
   if (generation !== documentGeneration) {
     return;
   }
 
   pdfDocument = loadedDocument;
+  loadedVersion = statePayload.documentVersion;
+  reloadPageWidthScale = keptPageWidthScale;
   pendingRestore = statePayload.state || {
     pageNumber: 1,
     anchorX: 0.5,
@@ -597,6 +656,21 @@ async function openDocument(documentRecord, { updateHistory = true } = {}) {
   pdfViewer.setDocument(pdfDocument);
   renderThumbnails(pdfDocument, generation);
   renderOutline(pdfDocument, generation);
+  renderComments();
+}
+
+
+async function reloadDocument({ savePosition = true } = {}) {
+  // Outside the reader, the version check on reopening takes care of the reload.
+  if (!currentDocument || elements.readerView.hidden) {
+    return;
+  }
+  try {
+    await openDocument(currentDocument, { updateHistory: false, reload: true, savePosition });
+  } catch (error) {
+    showToast(`Magazine could not be reloaded: ${error.message}`);
+    showLibrary({ updateHistory: false });
+  }
 }
 
 
@@ -644,7 +718,8 @@ async function applyZoom(zoom) {
     pageWidthScale = null;
     return;
   }
-  pageWidthScale = measurePageWidthScale();
+  pageWidthScale = reloadPageWidthScale ?? measurePageWidthScale();
+  reloadPageWidthScale = null;
 
   if (PRESET_SCALE_MODES.includes(zoom?.mode)) {
     if (zoom.mode !== "page-width") {
@@ -729,6 +804,7 @@ async function restorePosition(state) {
   updatePageControls(pageNumber);
   elements.readerLoading.hidden = true;
   restoringPosition = false;
+  positionCommentOverlays();
 }
 
 
@@ -876,11 +952,21 @@ function saveForPageExit() {
 
 
 async function synchronizeVisibleTab() {
-  if (!currentDocument || restoringPosition || pendingSave || saveLoop) {
+  if (!currentDocument || !pdfDocument || restoringPosition || pendingSave || saveLoop) {
+    return;
+  }
+  // An annotation request reloads the PDF itself.
+  if (commentBusy) {
     return;
   }
   try {
     const payload = await api(`/documents/${currentDocument.id}/state`);
+    // Comments added from another tab or device change the file.
+    if (loadedVersion && payload.documentVersion !== loadedVersion) {
+      // The saved position may be newer than the one shown here, so it is kept.
+      await reloadDocument({ savePosition: false });
+      return;
+    }
     const remote = payload.state;
     if (remote?.updatedAt && remote.updatedAt !== lastKnownUpdate) {
       lastKnownUpdate = remote.updatedAt;
@@ -908,13 +994,388 @@ function closeSidebar() {
 
 
 function selectSidebarTab(tab) {
-  const showThumbnails = tab === "thumbnails";
-  elements.thumbnailsTab.classList.toggle("active", showThumbnails);
-  elements.outlineTab.classList.toggle("active", !showThumbnails);
-  elements.thumbnailsTab.setAttribute("aria-selected", String(showThumbnails));
-  elements.outlineTab.setAttribute("aria-selected", String(!showThumbnails));
-  elements.thumbnailPanel.hidden = !showThumbnails;
-  elements.outlinePanel.hidden = showThumbnails;
+  const tabs = {
+    thumbnails: [elements.thumbnailsTab, elements.thumbnailPanel],
+    outline: [elements.outlineTab, elements.outlinePanel],
+    comments: [elements.commentsTab, elements.commentsPanel],
+  };
+  for (const [name, [button, panel]] of Object.entries(tabs)) {
+    button.classList.toggle("active", name === tab);
+    button.setAttribute("aria-selected", String(name === tab));
+    panel.hidden = name !== tab;
+  }
+  renderComments();
+}
+
+
+function closeSidebarOnNarrowScreen() {
+  if (window.matchMedia("(max-width: 900px)").matches) {
+    closeSidebar();
+  }
+}
+
+
+// Position of a rectangle of a page, in the scrolled content of the viewer.
+function pageRectToContainer(pageNumber, rect) {
+  const pageElement = elements.viewer.querySelector(`.page[data-page-number="${pageNumber}"]`);
+  if (!pageElement) {
+    return null;
+  }
+  const container = elements.viewerContainer;
+  const containerRect = container.getBoundingClientRect();
+  const pageRect = pageElement.getBoundingClientRect();
+  return {
+    left: pageRect.left - containerRect.left + container.scrollLeft + rect.x * pageRect.width,
+    top: pageRect.top - containerRect.top + container.scrollTop + rect.y * pageRect.height,
+    width: rect.width * pageRect.width,
+    height: rect.height * pageRect.height,
+  };
+}
+
+
+function positionSelectionButton() {
+  if (!selectionSnapshot) {
+    return;
+  }
+  const { pageNumber, rects } = selectionSnapshot;
+  const last = pageRectToContainer(pageNumber, rects[rects.length - 1]);
+  const first = pageRectToContainer(pageNumber, rects[0]);
+  if (!last || !first) {
+    return;
+  }
+  const button = elements.commentSelectionButton;
+  const container = elements.viewerContainer;
+  // Touch selections have handles, and possibly a native menu, below the text.
+  const gap = PLATFORM === "mobile" ? 34 : 6;
+  let top = last.top + last.height + gap;
+  if (top + button.offsetHeight > container.scrollTop + container.clientHeight) {
+    top = first.top - button.offsetHeight - gap;
+  }
+  const minimumLeft = container.scrollLeft + 8;
+  const maximumLeft = container.scrollLeft + container.clientWidth - button.offsetWidth - 8;
+  const centered = last.left + (last.width - button.offsetWidth) / 2;
+  button.style.left = `${clamp(centered, minimumLeft, Math.max(minimumLeft, maximumLeft))}px`;
+  button.style.top = `${Math.max(0, top)}px`;
+}
+
+
+function drawCommentPreview() {
+  elements.viewerContainer
+    .querySelectorAll(".comment-preview")
+    .forEach((preview) => preview.remove());
+  if (!commentDraft?.rects || !pdfDocument) {
+    return;
+  }
+  for (const rect of commentDraft.rects) {
+    const box = pageRectToContainer(commentDraft.pageNumber, rect);
+    if (!box) {
+      return;
+    }
+    const preview = document.createElement("div");
+    preview.className = "comment-preview";
+    for (const [property, value] of Object.entries(box)) {
+      preview.style[property] = `${value}px`;
+    }
+    elements.viewerContainer.append(preview);
+  }
+}
+
+
+function positionCommentOverlays() {
+  positionSelectionButton();
+  drawCommentPreview();
+}
+
+
+function hideSelectionButton() {
+  clearTimeout(selectionTimer);
+  selectionSnapshot = null;
+  selectionButtonPressed = false;
+  elements.commentSelectionButton.hidden = true;
+}
+
+
+function updateSelection() {
+  if (selectionButtonPressed || commentDraft) {
+    return;
+  }
+  const snapshot =
+    pdfDocument && !elements.readerView.hidden && !restoringPosition
+      ? snapshotSelection(window.getSelection(), elements.viewer)
+      : null;
+  if (!snapshot) {
+    multiPageNotified = false;
+    hideSelectionButton();
+    return;
+  }
+  if (snapshot.multiplePages) {
+    hideSelectionButton();
+    if (!multiPageNotified) {
+      multiPageNotified = true;
+      showToast("A comment can only cover text on a single page");
+    }
+    return;
+  }
+  selectionSnapshot = snapshot;
+  elements.commentSelectionButton.hidden = false;
+  positionSelectionButton();
+}
+
+
+function scheduleSelectionUpdate() {
+  clearTimeout(selectionTimer);
+  selectionTimer = setTimeout(updateSelection, SELECTION_DELAY_MS);
+}
+
+
+function updateKeyboardInset() {
+  const viewport = window.visualViewport;
+  const inset = viewport
+    ? Math.max(0, window.innerHeight - viewport.height - viewport.offsetTop)
+    : 0;
+  elements.commentForm.style.setProperty("--keyboard-inset", `${inset}px`);
+}
+
+
+function openCommentForm(draft) {
+  // The form belongs to the request in flight until it has finished.
+  if (commentBusy) {
+    return;
+  }
+  commentDraft = draft;
+  const editing = Boolean(draft.annotationId);
+  elements.commentFormTitle.textContent = editing
+    ? `Comment on page ${draft.pageNumber}`
+    : "New comment";
+  elements.commentQuote.textContent = draft.text;
+  elements.commentQuote.hidden = !draft.text;
+  elements.commentInput.value = draft.contents ?? "";
+  elements.commentDelete.hidden = !editing;
+  resetConfirmation(elements.commentDelete);
+  elements.commentForm.hidden = false;
+  hideSelectionButton();
+  window.getSelection()?.removeAllRanges();
+  updateKeyboardInset();
+  drawCommentPreview();
+  elements.commentInput.focus({ preventScroll: true });
+}
+
+
+function closeCommentForm() {
+  commentDraft = null;
+  elements.commentForm.hidden = true;
+  elements.commentInput.blur();
+  drawCommentPreview();
+}
+
+
+function setCommentBusy(busy) {
+  commentBusy = busy;
+  elements.commentSave.disabled = busy;
+  elements.commentDelete.disabled = busy;
+  elements.commentCancel.disabled = busy;
+  elements.commentInput.readOnly = busy;
+}
+
+
+// Runs one annotation request, then reloads the PDF that it has changed.
+async function changeAnnotation(request, { success, failure, closesForm }) {
+  if (commentBusy || !currentDocument || !pdfDocument) {
+    return;
+  }
+  const documentId = currentDocument.id;
+  setCommentBusy(true);
+  try {
+    // A pending position save must not be lost to the reload.
+    await flushCapturedPosition();
+    const payload = await request(`/documents/${documentId}/annotations`);
+    const documentRecord = documents.find((item) => item.id === documentId);
+    if (documentRecord) {
+      Object.assign(documentRecord, payload.document);
+    }
+    if (currentDocument?.id === documentId) {
+      if (closesForm) {
+        closeCommentForm();
+      }
+      showToast(success);
+      await reloadDocument();
+    }
+  } catch (error) {
+    if (error.status === 409 && currentDocument?.id === documentId) {
+      // The form stays open, so that the text can be saved again.
+      showToast("The PDF changed in the meantime and was reloaded. Try again.");
+      await reloadDocument();
+    } else {
+      showToast(`${failure}: ${error.message}`);
+    }
+  } finally {
+    setCommentBusy(false);
+  }
+}
+
+
+async function saveComment() {
+  const draft = commentDraft;
+  if (!draft || !pdfDocument) {
+    return;
+  }
+  const contents = elements.commentInput.value.trim();
+  const body = { pageNumber: draft.pageNumber, contents, version: loadedVersion };
+  if (!draft.annotationId) {
+    const pageView = pdfViewer.getPageView(draft.pageNumber - 1);
+    body.quadPoints = rectsToQuadPoints(draft.rects, pageView);
+  }
+  await changeAnnotation(
+    (path) =>
+      api(draft.annotationId ? `${path}/${draft.annotationId}` : path, {
+        method: draft.annotationId ? "PATCH" : "POST",
+        body: JSON.stringify(body),
+      }),
+    { success: "Comment saved", failure: "Comment was not saved", closesForm: true }
+  );
+}
+
+
+async function deleteHighlight({ pageNumber, annotationId }) {
+  const query = new URLSearchParams({ pageNumber, version: loadedVersion });
+  await changeAnnotation(
+    (path) => api(`${path}/${annotationId}?${query}`, { method: "DELETE" }),
+    {
+      success: "Highlight deleted",
+      failure: "Highlight was not deleted",
+      // A form opened for another highlight keeps its text.
+      closesForm: commentDraft?.annotationId === annotationId,
+    }
+  );
+}
+
+
+function resetConfirmation(button) {
+  clearTimeout(Number(button.dataset.confirmTimer));
+  delete button.dataset.confirmTimer;
+  button.textContent = "Delete";
+  button.classList.remove("confirming");
+}
+
+
+// Deletion takes two clicks, which avoids a blocking browser dialog.
+function bindDeleteButton(button, action) {
+  button.addEventListener("click", () => {
+    if (button.dataset.confirmTimer) {
+      resetConfirmation(button);
+      action();
+      return;
+    }
+    button.textContent = "Confirm";
+    button.classList.add("confirming");
+    button.dataset.confirmTimer = String(
+      setTimeout(() => resetConfirmation(button), CONFIRM_TIMEOUT_MS)
+    );
+  });
+}
+
+
+function goToHighlight(highlight) {
+  const [left, , , top] = highlight.rect;
+  pdfViewer.scrollPageIntoView({
+    pageNumber: highlight.pageNumber,
+    destArray: [null, { name: "XYZ" }, left - 20, top + 60, null],
+  });
+  queueCapturedPosition(150);
+  closeSidebarOnNarrowScreen();
+}
+
+
+function createCommentItem(highlight) {
+  const item = document.createElement("article");
+  const jump = document.createElement("button");
+  const page = document.createElement("span");
+  const quote = document.createElement("span");
+  const contents = document.createElement("span");
+  item.className = "comment-item";
+  jump.type = "button";
+  jump.className = "comment-jump";
+  page.className = "comment-item-page";
+  quote.className = "comment-item-quote";
+  contents.className = "comment-item-text";
+  page.textContent = `Page ${highlight.pageNumber}`;
+  quote.textContent = highlight.text;
+  quote.hidden = !highlight.text;
+  contents.textContent = highlight.contents;
+  contents.hidden = !highlight.contents;
+  jump.append(page, quote, contents);
+  jump.addEventListener("click", () => goToHighlight(highlight));
+  item.append(jump);
+
+  if (highlight.editable) {
+    const actions = document.createElement("div");
+    const edit = document.createElement("button");
+    const remove = document.createElement("button");
+    actions.className = "comment-item-actions";
+    edit.type = "button";
+    edit.textContent = "Edit";
+    remove.type = "button";
+    remove.className = "comment-delete";
+    remove.textContent = "Delete";
+    edit.addEventListener("click", () => {
+      goToHighlight(highlight);
+      openCommentForm({
+        pageNumber: highlight.pageNumber,
+        annotationId: highlight.id,
+        text: highlight.text,
+        contents: highlight.contents,
+      });
+    });
+    bindDeleteButton(remove, () =>
+      deleteHighlight({ pageNumber: highlight.pageNumber, annotationId: highlight.id })
+    );
+    actions.append(edit, remove);
+    item.append(actions);
+  }
+  return item;
+}
+
+
+function showCommentsMessage(message) {
+  const paragraph = document.createElement("p");
+  paragraph.className = "outline-empty";
+  paragraph.textContent = message;
+  elements.commentsView.replaceChildren(paragraph);
+}
+
+
+// Built when the tab is first shown, since it reads the annotations of every page.
+async function renderComments() {
+  const generation = documentGeneration;
+  if (
+    !pdfDocument ||
+    elements.readerSidebar.hidden ||
+    elements.commentsPanel.hidden ||
+    commentsGeneration === generation
+  ) {
+    return;
+  }
+  commentsGeneration = generation;
+  showCommentsMessage("Loading comments");
+  try {
+    const highlights = await collectHighlights(
+      pdfDocument,
+      () => generation !== documentGeneration
+    );
+    if (!highlights) {
+      return;
+    }
+    if (!highlights.length) {
+      showCommentsMessage("Select text in the PDF to add a comment.");
+      return;
+    }
+    elements.commentsView.replaceChildren(...highlights.map(createCommentItem));
+  } catch (error) {
+    if (generation === documentGeneration) {
+      commentsGeneration = null;
+      showCommentsMessage(`Comments could not be read: ${error.message}`);
+    }
+  }
 }
 
 
@@ -982,9 +1443,7 @@ function renderThumbnails(loadedDocument, generation) {
     button.addEventListener("click", () => {
       pdfViewer.currentPageNumber = pageNumber;
       queueCapturedPosition(150);
-      if (window.matchMedia("(max-width: 900px)").matches) {
-        closeSidebar();
-      }
+      closeSidebarOnNarrowScreen();
     });
     fragment.append(button);
     thumbnailObserver.observe(button);
@@ -1033,9 +1492,7 @@ async function renderOutline(loadedDocument, generation) {
         if (item.dest) {
           await linkService.goToDestination(item.dest);
           queueCapturedPosition(150);
-          if (window.matchMedia("(max-width: 900px)").matches) {
-            closeSidebar();
-          }
+          closeSidebarOnNarrowScreen();
         }
       });
       listItem.append(button);
@@ -1295,10 +1752,12 @@ elements.closeDocument.addEventListener("click", closeCurrentDocument);
 
 elements.toggleSidebar.addEventListener("click", () => {
   setSidebar(elements.readerSidebar.hidden);
+  renderComments();
 });
 elements.sidebarScrim.addEventListener("click", closeSidebar);
 elements.thumbnailsTab.addEventListener("click", () => selectSidebarTab("thumbnails"));
 elements.outlineTab.addEventListener("click", () => selectSidebarTab("outline"));
+elements.commentsTab.addEventListener("click", () => selectSidebarTab("comments"));
 
 elements.previousPage.addEventListener("click", () => {
   const displayedPage = Number.parseInt(elements.pageNumber.value, 10) || 1;
@@ -1353,6 +1812,60 @@ elements.findForm.addEventListener("submit", (event) => {
 elements.findPrevious.addEventListener("click", () => runFind({ previous: true, again: true }));
 elements.findInput.addEventListener("input", () => runFind());
 
+document.addEventListener("selectionchange", scheduleSelectionUpdate);
+// Keeps the selection while the button is pressed, and the button while the
+// selection collapses, as happens on touch screens.
+elements.commentSelectionButton.addEventListener("pointerdown", (event) => {
+  event.preventDefault();
+  selectionButtonPressed = true;
+});
+document.addEventListener("pointerup", () => {
+  if (!selectionButtonPressed) {
+    return;
+  }
+  setTimeout(() => {
+    if (selectionButtonPressed) {
+      selectionButtonPressed = false;
+      scheduleSelectionUpdate();
+    }
+  }, 300);
+});
+elements.commentSelectionButton.addEventListener("pointercancel", () => {
+  selectionButtonPressed = false;
+  scheduleSelectionUpdate();
+});
+elements.commentSelectionButton.addEventListener("click", () => {
+  if (selectionSnapshot) {
+    openCommentForm({ ...selectionSnapshot });
+  }
+});
+
+elements.commentForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  saveComment();
+});
+elements.commentForm.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !commentBusy) {
+    event.preventDefault();
+    closeCommentForm();
+  } else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+    event.preventDefault();
+    saveComment();
+  }
+});
+elements.commentCancel.addEventListener("click", closeCommentForm);
+bindDeleteButton(elements.commentDelete, () => {
+  if (commentDraft?.annotationId) {
+    deleteHighlight(commentDraft);
+  }
+});
+window.visualViewport?.addEventListener("resize", updateKeyboardInset);
+window.visualViewport?.addEventListener("scroll", updateKeyboardInset);
+// Follows zoom, sidebar and window changes, which all move the pages.
+const overlayObserver = new ResizeObserver(positionCommentOverlays);
+overlayObserver.observe(elements.viewerContainer);
+overlayObserver.observe(elements.viewer);
+
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
     saveForPageExit();
@@ -1402,6 +1915,7 @@ window.addEventListener("popstate", async () => {
     if (pageWidthScale === null && lastLocalPosition) {
       await restorePosition(lastLocalPosition);
     }
+    await synchronizeVisibleTab();
   }
 });
 

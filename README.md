@@ -196,8 +196,20 @@ retired credentials and remains on the Mac.
 
 The PDF Reader provides a shared browser-based magazine library with synchronized
 document, page, and normalized on-page position state. PDF files are managed in
-FileBrowser's root-level `Magazines` directory. The reader mounts that directory
-read-only and stores reading state in `pdf-reader/data/pdf-reader.sqlite3`.
+FileBrowser's root-level `Magazines` directory and reading state is stored in
+`pdf-reader/data/pdf-reader.sqlite3`.
+
+Selected text can be highlighted and commented. These annotations are saved into
+the PDF files themselves, so a file downloaded from the reader or from
+FileBrowser includes them. The `Magazines` directory and its subdirectories must
+therefore be writable by UID `1000`:
+
+```bash
+docker compose exec pdf-reader \
+  find /library -type d ! -writable
+```
+
+The command prints the directories that are not writable, and nothing otherwise.
 
 The developer reference is available in `pdf-reader/README.md`.
 

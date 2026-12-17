@@ -6,10 +6,17 @@ import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from flask import Flask, abort, jsonify, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
+
+from backend.annotations import (
+    AnnotationError,
+    add_highlight,
+    delete_highlight,
+    update_highlight,
+)
 
 
 SAMPLE_SIZE = 1024 * 1024
@@ -19,10 +26,18 @@ MAX_MOBILE_ZOOM_PERCENT = 500
 PLATFORMS = ("desktop", "mobile")
 ZOOM_PRESETS = ("page-width", "page-fit", "auto")
 MAX_ZOOM_RATIO = 20.0
+MAX_QUADS = 500
+MAX_COMMENT_LENGTH = 10000
+MAX_COORDINATE = 1_000_000.0
 
 
 def utc_timestamp() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def document_version(size: int, modified_ns: int) -> str:
+    """Identify the bytes of a file, so that clients notice changes."""
+    return f"{size}-{modified_ns}"
 
 
 class LibraryStore:
@@ -30,7 +45,7 @@ class LibraryStore:
         self.library_root = library_root.resolve()
         self.database_path = database_path
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
-        self._scan_lock = threading.Lock()
+        self._library_lock = threading.Lock()
         self._initialize_database()
 
     def _connect(self) -> sqlite3.Connection:
@@ -110,7 +125,7 @@ class LibraryStore:
         return digest.hexdigest()
 
     def scan_library(self) -> None:
-        with self._scan_lock:
+        with self._library_lock:
             self.library_root.mkdir(parents=True, exist_ok=True)
             paths = sorted(
                 path
@@ -217,16 +232,21 @@ class LibraryStore:
 
     def list_documents(self) -> list[dict[str, Any]]:
         self.scan_library()
+        return self._read_documents()
+
+    def _read_documents(self, document_id: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as connection:
             rows = connection.execute(
                 """
                 SELECT
-                    d.id, d.relative_path, d.name, d.size, d.modified_at,
-                    r.page_number, r.updated_at
+                    d.id, d.relative_path, d.name, d.size, d.modified_ns,
+                    d.modified_at, r.page_number, r.updated_at
                 FROM documents d
                 LEFT JOIN reading_states r ON r.document_id = d.id
+                WHERE ?1 IS NULL OR d.id = ?1
                 ORDER BY d.relative_path COLLATE NOCASE
-                """
+                """,
+                (document_id,),
             ).fetchall()
 
         return [
@@ -239,6 +259,7 @@ class LibraryStore:
                 else "",
                 "size": row["size"],
                 "modifiedAt": row["modified_at"],
+                "version": document_version(row["size"], row["modified_ns"]),
                 "lastPage": row["page_number"],
                 "lastReadAt": row["updated_at"],
             }
@@ -269,6 +290,50 @@ class LibraryStore:
         if not path.is_file() or path.suffix.lower() != ".pdf":
             abort(404, description="Document not found")
         return path
+
+    def current_version(self, document: sqlite3.Row) -> str:
+        stat = self.document_path(document).stat()
+        return document_version(stat.st_size, stat.st_mtime_ns)
+
+    def mutate_document(
+        self,
+        document_id: str,
+        expected_version: str | None,
+        operation: Callable[[Path], Any],
+    ) -> tuple[dict[str, Any], Any]:
+        """Change the content of a PDF while keeping its identity and state.
+
+        The library lock keeps a concurrent scan from seeing the new file before
+        its row is updated, which would give the document a new ID.
+        """
+        self.require_document(document_id)
+        with self._library_lock:
+            document = self.get_document(document_id)
+            if document is None:
+                abort(404, description="Document not found")
+            path = self.document_path(document)
+            if expected_version not in (None, self.current_version(document)):
+                abort(409, description="The PDF changed in the meantime")
+
+            result = operation(path)
+
+            stat = path.stat()
+            with self._connect() as connection:
+                connection.execute(
+                    """
+                    UPDATE documents
+                    SET fingerprint = ?, size = ?, modified_ns = ?, modified_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        self._document_fingerprint(path, stat.st_size),
+                        stat.st_size,
+                        stat.st_mtime_ns,
+                        datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+                        document_id,
+                    ),
+                )
+            return self._read_documents(document_id)[0], result
 
     def get_reading_state(self, document_id: str) -> dict[str, Any] | None:
         with self._connect() as connection:
@@ -416,6 +481,63 @@ def parse_zoom(value: Any) -> dict[str, Any]:
     return {"mode": mode, "ratio": float(ratio)}
 
 
+def require_json_object() -> dict[str, Any]:
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        abort(400, description="A JSON object is required")
+    return payload
+
+
+def parse_page_number(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        abort(400, description="pageNumber must be an integer")
+    if value < 1:
+        abort(400, description="pageNumber must be at least 1")
+    return value
+
+
+def parse_quads(value: Any) -> list[list[float]]:
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_QUADS:
+        abort(400, description=f"quadPoints must hold 1 to {MAX_QUADS} quads")
+    for quad in value:
+        if not isinstance(quad, list) or len(quad) != 8:
+            abort(400, description="Each quad must hold 8 numbers")
+        for number in quad:
+            if isinstance(number, bool) or not isinstance(number, (int, float)):
+                abort(400, description="Each quad must hold 8 numbers")
+            # The chained comparison also rejects NaN and infinity.
+            if not -MAX_COORDINATE <= number <= MAX_COORDINATE:
+                abort(400, description="Quad coordinates are out of range")
+        width = max(quad[0::2]) - min(quad[0::2])
+        height = max(quad[1::2]) - min(quad[1::2])
+        if min(width, height) <= 0:
+            abort(400, description="Quads must have a non-empty area")
+    return value
+
+
+def parse_contents(value: Any) -> str:
+    if not isinstance(value, str):
+        abort(400, description="contents must be a string")
+    if len(value) > MAX_COMMENT_LENGTH:
+        abort(
+            400,
+            description=f"contents must be at most {MAX_COMMENT_LENGTH} characters",
+        )
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        abort(400, description="contents must be valid Unicode")
+    return value
+
+
+def parse_version(value: Any, required: bool = True) -> str | None:
+    if value is None and not required:
+        return None
+    if not isinstance(value, str) or not value:
+        abort(400, description="version must be a non-empty string")
+    return value
+
+
 def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     app = Flask(__name__, static_folder=None)
     app.config.from_mapping(
@@ -442,7 +564,12 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         if request.path.startswith("/pdf-reader/api/"):
             response.headers["Cache-Control"] = "no-store"
         elif request.path.startswith("/pdf-reader/content/"):
-            response.headers["Cache-Control"] = "private, max-age=3600"
+            # Downloads are always revalidated, so that they include new comments.
+            response.headers["Cache-Control"] = (
+                "private, no-cache"
+                if request.args.get("download") == "1"
+                else "private, max-age=3600"
+            )
         elif request.path == "/pdf-reader/":
             response.headers["Cache-Control"] = "no-cache"
         return response
@@ -499,8 +626,13 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
 
     @app.get("/pdf-reader/api/documents/<document_id>/state")
     def document_state(document_id: str):
-        store.require_document(document_id)
-        return jsonify({"state": store.get_reading_state(document_id)})
+        document = store.require_document(document_id)
+        return jsonify(
+            {
+                "state": store.get_reading_state(document_id),
+                "documentVersion": store.current_version(document),
+            }
+        )
 
     @app.put("/pdf-reader/api/documents/<document_id>/state")
     def update_document_state(document_id: str):
@@ -539,20 +671,76 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             platform,
             zoom,
         )
-        return jsonify({"state": state})
+        document = store.require_document(document_id)
+        return jsonify(
+            {"state": state, "documentVersion": store.current_version(document)}
+        )
+
+    def change_annotations(
+        document_id: str,
+        version: str | None,
+        operation: Callable[[Path], Any],
+    ) -> tuple[dict[str, Any], Any]:
+        try:
+            return store.mutate_document(document_id, version, operation)
+        except AnnotationError as error:
+            abort(error.status, description=str(error))
+        except OSError as error:
+            app.logger.warning("Annotation write failed", exc_info=True)
+            abort(503, description=f"The PDF could not be written: {error.strerror}")
+
+    @app.post("/pdf-reader/api/documents/<document_id>/annotations")
+    def create_annotation(document_id: str):
+        payload = require_json_object()
+        page_number = parse_page_number(payload.get("pageNumber"))
+        quads = parse_quads(payload.get("quadPoints"))
+        contents = parse_contents(payload.get("contents"))
+        document, annotation_id = change_annotations(
+            document_id,
+            parse_version(payload.get("version"), required=False),
+            lambda path: add_highlight(path, page_number, quads, contents),
+        )
+        return jsonify({"annotation": {"id": annotation_id}, "document": document}), 201
+
+    @app.patch(
+        "/pdf-reader/api/documents/<document_id>/annotations/<annotation_id>"
+    )
+    def edit_annotation(document_id: str, annotation_id: str):
+        payload = require_json_object()
+        page_number = parse_page_number(payload.get("pageNumber"))
+        contents = parse_contents(payload.get("contents"))
+        document, _result = change_annotations(
+            document_id,
+            parse_version(payload.get("version")),
+            lambda path: update_highlight(path, page_number, annotation_id, contents),
+        )
+        return jsonify({"document": document})
+
+    @app.delete(
+        "/pdf-reader/api/documents/<document_id>/annotations/<annotation_id>"
+    )
+    def remove_annotation(document_id: str, annotation_id: str):
+        page_number = parse_page_number(request.args.get("pageNumber", type=int))
+        document, _result = change_annotations(
+            document_id,
+            parse_version(request.args.get("version")),
+            lambda path: delete_highlight(path, page_number, annotation_id),
+        )
+        return jsonify({"document": document})
 
     @app.get("/pdf-reader/content/<document_id>")
     def document_content(document_id: str):
         document = store.require_document(document_id)
         path = store.document_path(document)
+        stat = path.stat()
         return send_file(
             path,
             mimetype="application/pdf",
             as_attachment=request.args.get("download") == "1",
             download_name=document["name"],
             conditional=True,
-            etag=document["id"],
-            last_modified=path.stat().st_mtime,
+            etag=f"{document['id']}-{document_version(stat.st_size, stat.st_mtime_ns)}",
+            last_modified=stat.st_mtime,
         )
 
     @app.get("/pdf-reader/")
