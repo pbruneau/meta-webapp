@@ -1,148 +1,109 @@
 import SwiftUI
 
 struct ContentView: View {
+    private static let margin: CGFloat = 8
+
     @State private var model = GameModel()
-    @FocusState private var inputFocused: Bool
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+
+    /// Landscape on iPhone, where the height is limited.
+    private var isCompact: Bool {
+        verticalSizeClass == .compact
+    }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    inputField
-                    if !model.current.isEmpty {
-                        currentWord
-                    }
-                    controls
-                    stackedWords
-                    if !model.stack.isEmpty {
-                        results
-                    }
-                }
-                .padding()
-            }
-            .scrollDismissesKeyboard(.immediately)
-            .navigationTitle("DESUTOM")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Nouvelle partie") { model.newGame() }
-                        .disabled(model.stack.isEmpty && model.current.isEmpty)
-                }
-            }
-        }
-    }
-
-    private var inputField: some View {
-        TextField("Taper un mot", text: $model.draft)
-            .textInputAutocapitalization(.characters)
-            .autocorrectionDisabled()
-            .keyboardType(.asciiCapable)
-            .textFieldStyle(.roundedBorder)
-            .font(.title3)
-            .focused($inputFocused)
-            .onChange(of: model.draft) { model.draftChanged() }
-    }
-
-    private var currentWord: some View {
-        FlowLayout {
-            ForEach(Array(model.current.enumerated()), id: \.offset) { index, letter in
-                Button {
-                    model.cycleColor(at: index)
-                } label: {
-                    LetterTile(letter: letter)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
-    private var controls: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Button("Ajouter Mot") {
-                model.addWord()
-                inputFocused = false
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(model.current.isEmpty)
-
-            Toggle("Lemmes uniquement", isOn: $model.lemmasOnly)
-        }
-    }
-
-    private var stackedWords: some View {
-        VStack(spacing: 10) {
-            ForEach(model.stack) { word in
-                HStack {
-                    FlowLayout {
-                        ForEach(Array(word.letters.enumerated()), id: \.offset) { _, letter in
-                            LetterTile(letter: letter)
+        GeometryReader { proxy in
+            VStack(spacing: 0) {
+                header
+                ScrollViewReader { scroll in
+                    ScrollView {
+                        VStack(spacing: 12) {
+                            LetterGrid(model: model, width: proxy.size.width)
+                            settings
+                            if !model.stack.isEmpty {
+                                suggestions
+                            }
                         }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    Button(role: .destructive) {
-                        model.remove(word.id)
-                    } label: {
-                        Image(systemName: "trash")
-                            .frame(minWidth: 44, minHeight: 44)
-                    }
-                    .accessibilityLabel("Supprimer le mot")
-                }
-            }
-        }
-    }
-
-    private var results: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // Verbatim, to avoid a thousands separator
-            Text(verbatim: "\(model.suggestions.count) \(model.suggestions.count > 1 ? "mots" : "mot")")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 6)], spacing: 6) {
-                ForEach(model.suggestions, id: \.self) { word in
-                    Text(word)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.5)
-                        .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
-                        .padding(.horizontal, 4)
-                        .border(.secondary)
+                    }
+                    .onChange(of: model.current.count) {
+                        scroll.scrollTo(LetterGrid.currentRowID)
+                    }
                 }
+                KeyboardView(states: model.keyStates,
+                             width: max(0, proxy.size.width - Self.margin),
+                             keyHeight: isCompact ? 30 : 45,
+                             type: model.type,
+                             delete: model.deleteLast,
+                             enter: model.addWord)
+                    .padding(.vertical, 4)
             }
         }
+        .background(Theme.background)
+        .foregroundStyle(.white)
     }
-}
 
-private struct LetterTile: View {
-    let letter: Letter
-
-    var body: some View {
-        Text(String(letter.character))
-            .font(.title3.bold())
-            .foregroundStyle(.white)
-            .frame(minWidth: 40, minHeight: 44)
-            .background(letter.color.tint, in: .rect(cornerRadius: 8))
-            .accessibilityLabel("\(String(letter.character)), \(letter.color.name)")
-    }
-}
-
-private extension LetterColor {
-    /// Same colors as the web version.
-    var tint: Color {
-        switch self {
-        case .blue: Color(red: 0, green: 0, blue: 1)
-        case .red: Color(red: 1, green: 0, blue: 0)
-        case .yellow: Color(red: 218 / 255, green: 165 / 255, blue: 32 / 255)
+    private var header: some View {
+        VStack(spacing: 4) {
+            ZStack {
+                Text("DESUTOM")
+                    .font(Theme.font(isCompact ? 28 : 48))
+                    .accessibilityAddTraits(.isHeader)
+                HStack {
+                    Spacer()
+                    Button {
+                        model.newGame()
+                    } label: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .font(.system(size: isCompact ? 20 : 26))
+                            .foregroundStyle(Theme.chrome)
+                            .frame(width: 48, height: isCompact ? 32 : 48)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(model.stack.isEmpty && model.current.isEmpty)
+                    .accessibilityLabel("Nouvelle partie")
+                }
+            }
+            Theme.chrome.frame(height: 1)
         }
+        .padding(.horizontal, Self.margin / 2)
     }
 
-    var name: String {
-        switch self {
-        case .blue: "bleu"
-        case .red: "rouge"
-        case .yellow: "jaune"
+    private var settings: some View {
+        HStack {
+            if !model.stack.isEmpty {
+                // Verbatim, to avoid a thousands separator
+                Text(verbatim: "\(model.suggestions.count) \(model.suggestions.count > 1 ? "mots" : "mot")")
+                    .foregroundStyle(Theme.chrome)
+            }
+            Spacer()
+            Toggle("Lemmes uniquement", isOn: $model.lemmasOnly)
+                .fixedSize()
+                .tint(Theme.cell)
         }
+        .font(Theme.textFont(16))
+        .padding(.horizontal, Self.margin)
+    }
+
+    /// All suggestions have the length of the word to find: fewer columns for long words.
+    private var suggestions: some View {
+        let length = model.wordLength ?? 0
+        let columns = length <= 10 ? 3 : length <= 17 ? 2 : 1
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: columns),
+                         spacing: 6) {
+            ForEach(model.suggestions, id: \.self) { word in
+                Text(word)
+                    .font(Theme.textFont(17))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.5)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 4)
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.white, lineWidth: 1))
+            }
+        }
+        .padding(.horizontal, Self.margin)
     }
 }
 

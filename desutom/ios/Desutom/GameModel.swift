@@ -9,9 +9,12 @@ struct StackedWord: Identifiable {
 /// State of the current game.
 @MainActor @Observable
 final class GameModel {
-    /// Content of the input field.
-    var draft = ""
-    /// Letters of the word being typed, with their colors.
+    /// Longest word of the lists.
+    static let maximumLength = 25
+    /// Shortest word of the reference game, used before the length is known.
+    static let minimumColumns = 6
+
+    /// Letters of the row being typed, with their colors.
     private(set) var current: Guess = []
     private(set) var stack: [StackedWord] = []
     private(set) var suggestions: [String] = []
@@ -26,15 +29,66 @@ final class GameModel {
         self.loadEngine = loadEngine
     }
 
-    /// Normalizes the input and resets the colors when the word changes:
-    /// first letter red, the others blue.
-    func draftChanged() {
-        let word = WordEngine.normalize(draft)
-        if word != draft { draft = word }
-        guard word != String(current.map(\.character)) else { return }
-        current = word.enumerated().map { index, character in
-            Letter(character: character, color: index == 0 ? .red : .blue)
+    /// Length of the word to find, fixed by the first added word.
+    var wordLength: Int? {
+        stack.first?.letters.count
+    }
+
+    var columns: Int {
+        wordLength ?? max(Self.minimumColumns, current.count)
+    }
+
+    /// Letters marked red in the added words, by position.
+    var knownLetters: [Int: Character] {
+        var known: [Int: Character] = [:]
+        for word in stack {
+            for (position, letter) in word.letters.enumerated() where letter.color == .red {
+                known[position] = letter.character
+            }
         }
+        return known
+    }
+
+    /// Content of the row being typed, `nil` standing for a dot. When nothing is
+    /// typed, the known letters are displayed, as in the reference game.
+    var currentRow: [Letter?] {
+        let letters: [Letter?]
+        if current.isEmpty {
+            let known = knownLetters
+            letters = (0..<columns).map { position in
+                known[position].map { Letter(character: $0, color: .blue) }
+            }
+        } else {
+            letters = current
+        }
+        return letters + Array(repeating: nil, count: max(0, columns - letters.count))
+    }
+
+    /// Best color of each letter of the added words. Blue means absent.
+    var keyStates: [Character: LetterColor] {
+        var states: [Character: LetterColor] = [:]
+        for letter in stack.flatMap(\.letters)
+        where states[letter.character].map({ $0.rank < letter.color.rank }) ?? true {
+            states[letter.character] = letter.color
+        }
+        return states
+    }
+
+    var canAddWord: Bool {
+        !current.isEmpty && (wordLength == nil || current.count == wordLength)
+    }
+
+    /// Adds a letter to the row being typed. The known first letter is inserted
+    /// when the word is started with another one.
+    func type(_ character: Character) {
+        if current.isEmpty, let first = knownLetters[0], first != character {
+            append(first)
+        }
+        append(character)
+    }
+
+    func deleteLast() {
+        _ = current.popLast()
     }
 
     func cycleColor(at index: Int) {
@@ -43,9 +97,9 @@ final class GameModel {
     }
 
     func addWord() {
-        guard !current.isEmpty else { return }
+        guard canAddWord else { return }
         stack.append(StackedWord(letters: current))
-        clearInput()
+        current = []
         update()
     }
 
@@ -56,13 +110,16 @@ final class GameModel {
 
     func newGame() {
         stack = []
-        clearInput()
+        current = []
         update()
     }
 
-    private func clearInput() {
-        draft = ""
-        current = []
+    private func append(_ character: Character) {
+        let position = current.count
+        guard position < wordLength ?? Self.maximumLength else { return }
+        // Red for a known letter, and for the first letter of a new game
+        let isRed = knownLetters[position] == character || (position == 0 && stack.isEmpty)
+        current.append(Letter(character: character, color: isRed ? .red : .blue))
     }
 
     private func update() {
@@ -73,5 +130,15 @@ final class GameModel {
         let engine = engines[lemmasOnly] ?? loadEngine(lemmasOnly)
         engines[lemmasOnly] = engine
         suggestions = engine.suggestions(for: stack.map(\.letters))
+    }
+}
+
+private extension LetterColor {
+    var rank: Int {
+        switch self {
+        case .blue: 0
+        case .yellow: 1
+        case .red: 2
+        }
     }
 }

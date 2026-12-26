@@ -1,10 +1,12 @@
 """Generate the data of the iPhone app from the backend code.
 
-Writes the two ranked word lists and the test fixtures. The script imports
+Writes the two ranked word lists and the test fixtures, restricted to the words
+which the keyboard of the app can type (A to Z). The script imports
 app.py and must run in the desutom-backend container, so that the ranking uses
 the same Python and library versions as the web version. See ../README.md.
 """
 import json
+import multiprocessing
 import os
 import random
 import sys
@@ -34,11 +36,22 @@ def query(stack, canonical):
     return response.get_json()
 
 
+def typable(word):
+    """Whether the word can be entered on the keyboard of the app."""
+    return word.isascii() and word.isalpha()
+
+
 def ranked_words(canonical):
     # Any request loads the reference words of the mode into the backend globals
     query([{'word': 'A', 'colors': [RED]}], canonical)
     words = app.rank_words_by_entropy(app.refwords, app.dictionary_frequencies)
-    return app.unique_first_occurrences(words)
+    # Filtered after ranking, to keep the order of the web version
+    return [w for w in app.unique_first_occurrences(words) if typable(w)]
+
+
+def expected_words(game):
+    stack, canonical = game
+    return [w for w in query(stack, canonical) if typable(w)]
 
 
 def feedback(guess, target):
@@ -80,7 +93,7 @@ def random_games(words_by_mode, count, seed=0):
     games = []
     for index in range(count):
         canonical = index % 2 == 0
-        words = [w for w in words_by_mode[canonical] if w.isalpha()]
+        words = words_by_mode[canonical]
         target = rng.choice([w for w in words if 4 <= len(w) <= 12])
         same_length = [w for w in words if len(w) == len(target)]
         same_first = [w for w in same_length if w[0] == target[0]]
@@ -104,9 +117,13 @@ def main():
             f.write('\n'.join(words_by_mode[canonical]) + '\n')
         print('%s: %d words' % (name, len(words_by_mode[canonical])))
 
+    games = fixed_games() + random_games(words_by_mode, RANDOM_GAMES)
+    # Each request rebuilds the word list of the backend, hence the parallel processes
+    with multiprocessing.Pool(min(8, os.cpu_count())) as pool:
+        answers = pool.map(expected_words, games)
     fixtures = [
-        {'canonical': canonical, 'stack': stack, 'expected': query(stack, canonical)}
-        for stack, canonical in fixed_games() + random_games(words_by_mode, RANDOM_GAMES)
+        {'canonical': canonical, 'stack': stack, 'expected': expected}
+        for (stack, canonical), expected in zip(games, answers)
     ]
     os.makedirs(os.path.dirname(FIXTURES_PATH), exist_ok=True)
     with open(FIXTURES_PATH, 'w', encoding='utf-8') as f:

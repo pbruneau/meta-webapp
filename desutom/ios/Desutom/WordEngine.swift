@@ -56,15 +56,6 @@ struct WordEngine: Sendable {
             .filter { entry in rules.allSatisfy { $0.accepts(entry.bytes) } }
             .map(\.word)
     }
-
-    /// Uppercase text without accents, to match the unaccented word list.
-    static func normalize(_ text: String) -> String {
-        text.uppercased()
-            .replacingOccurrences(of: "Œ", with: "OE")
-            .replacingOccurrences(of: "Æ", with: "AE")
-            .replacingOccurrences(of: "’", with: "'")
-            .folding(options: .diacriticInsensitive, locale: Locale(identifier: "fr_FR"))
-    }
 }
 
 /// Constraints given by one guess. Counterpart of `transcode_word` and
