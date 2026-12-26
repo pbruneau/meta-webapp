@@ -1,0 +1,6 @@
+// Settings common to all targets
+IPHONEOS_DEPLOYMENT_TARGET = 26.0
+CODE_SIGN_STYLE = Automatic
+
+// Local, untracked settings (signing team), see Local.xcconfig.example
+#include? "Local.xcconfig"

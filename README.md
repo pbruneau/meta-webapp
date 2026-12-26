@@ -192,6 +192,12 @@ For the Raspberry Pi cutover:
 Only the clean repository belongs on the Pi. The full-history archive contains
 retired credentials and remains on the Mac.
 
+## DESUTOM iPhone app
+
+A native, offline iPhone version of DESUTOM lives in `desutom/ios`. It is built and
+installed from a Mac, independently of the Compose deployment. See
+`desutom/ios/README.md`.
+
 ## PDF Reader
 
 The PDF Reader provides a shared browser-based magazine library with synchronized
