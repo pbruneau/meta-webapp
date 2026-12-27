@@ -57,6 +57,15 @@ struct WordEngineTests {
         #expect(result == ["eta"])
     }
 
+    @Test func ignoresBlanks() {
+        let engine = WordEngine(words: ["mer", "met", "mie", "sel", "mers"])
+        let first = engine.suggestions(for: [guess("M..", [.red, .blue, .blue])])
+        #expect(first == ["mer", "met", "mie"])
+        // E elsewhere than in third position
+        let misplaced = engine.suggestions(for: [guess("M.E", [.red, .blue, .yellow])])
+        #expect(misplaced == ["mer", "met"])
+    }
+
     @Test func mixedLengthsGiveNoResult() {
         let engine = WordEngine(words: ["ab", "abc"])
         let result = engine.suggestions(for: [guess("AB", [.red, .red]),
@@ -185,6 +194,31 @@ struct GameModelTests {
 
         model.lemmasOnly = false
         #expect(model.suggestions == ["abc", "abd"])
+    }
+
+    @Test func keepsBlanksWithoutColor() {
+        let model = makeModel()
+        type(".A", in: model)
+        #expect(model.current.map(\.color) == [.blue, .blue])
+        model.cycleColor(at: 0)
+        #expect(model.current[0].color == .blue)
+    }
+
+    @Test func insertsKnownFirstLetterBeforeBlank() {
+        let model = makeStartedModel()
+        type(".", in: model)
+        #expect(word(model) == "A.")
+    }
+
+    @Test func addsWordWithBlanks() {
+        let model = makeModel()
+        type("A..", in: model)
+        #expect(model.canAddWord)
+        model.addWord()
+        #expect(model.wordLength == 3)
+        #expect(model.suggestions == ["abc"])
+        #expect(model.knownLetters == [0: "A"])
+        #expect(model.keyStates == ["A": .red])
     }
 
     @Test func startsNewGame() {

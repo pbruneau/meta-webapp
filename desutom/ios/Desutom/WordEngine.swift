@@ -17,8 +17,15 @@ enum LetterColor: String, Codable, Sendable {
 }
 
 struct Letter: Hashable, Sendable {
+    /// Unknown letter, typed with the "." key.
+    static let blank: Character = "."
+
     let character: Character
     var color: LetterColor
+
+    var isBlank: Bool {
+        character == Self.blank
+    }
 }
 
 typealias Guess = [Letter]
@@ -70,7 +77,8 @@ private struct Rule {
         length = guess.count
         var found: [UInt8: Int] = [:]  // red and yellow occurrences
         var exhausted: Set<UInt8> = []  // letters with a blue occurrence
-        for (index, letter) in guess.enumerated() {
+        // A blank puts no constraint, but counts in the length
+        for (index, letter) in guess.enumerated() where !letter.isBlank {
             // Words are stored in lowercase ASCII; 0 matches none of their letters
             let code = letter.character.lowercased().first?.asciiValue ?? 0
             found[code, default: 0] += letter.color == .blue ? 0 : 1

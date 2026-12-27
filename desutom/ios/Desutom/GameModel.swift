@@ -49,8 +49,8 @@ final class GameModel {
         return known
     }
 
-    /// Content of the row being typed, `nil` standing for a dot. When nothing is
-    /// typed, the known letters are displayed, as in the reference game.
+    /// Content of the row being typed, `nil` standing for an untyped position. When
+    /// nothing is typed, the known letters are displayed, as in the reference game.
     var currentRow: [Letter?] {
         let letters: [Letter?]
         if current.isEmpty {
@@ -68,7 +68,8 @@ final class GameModel {
     var keyStates: [Character: LetterColor] {
         var states: [Character: LetterColor] = [:]
         for letter in stack.flatMap(\.letters)
-        where states[letter.character].map({ $0.rank < letter.color.rank }) ?? true {
+        where !letter.isBlank
+            && states[letter.character].map({ $0.rank < letter.color.rank }) ?? true {
             states[letter.character] = letter.color
         }
         return states
@@ -92,7 +93,7 @@ final class GameModel {
     }
 
     func cycleColor(at index: Int) {
-        guard current.indices.contains(index) else { return }
+        guard current.indices.contains(index), !current[index].isBlank else { return }
         current[index].color = current[index].color.next
     }
 
@@ -117,8 +118,9 @@ final class GameModel {
     private func append(_ character: Character) {
         let position = current.count
         guard position < wordLength ?? Self.maximumLength else { return }
-        // Red for a known letter, and for the first letter of a new game
-        let isRed = knownLetters[position] == character || (position == 0 && stack.isEmpty)
+        // Red for a known letter, and for the first letter of a new game. Never red for a blank
+        let isRed = character != Letter.blank
+            && (knownLetters[position] == character || (position == 0 && stack.isEmpty))
         current.append(Letter(character: character, color: isRed ? .red : .blue))
     }
 

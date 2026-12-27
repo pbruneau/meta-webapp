@@ -57,7 +57,7 @@ struct LetterGrid: View {
     private func currentRow(size: CGFloat) -> some View {
         HStack(spacing: 0) {
             ForEach(Array(model.currentRow.enumerated()), id: \.offset) { index, letter in
-                if index < model.current.count, let letter {
+                if index < model.current.count, let letter, !letter.isBlank {
                     Button {
                         model.cycleColor(at: index)
                     } label: {
@@ -68,7 +68,8 @@ struct LetterGrid: View {
                 } else if let letter {
                     LetterCell(letter: letter, size: size)
                         .accessibilityElement()
-                        .accessibilityLabel("\(String(letter.character)), trouvée")
+                        .accessibilityLabel(letter.isBlank ? label(letter)
+                                            : "\(String(letter.character)), trouvée")
                 } else {
                     LetterCell(letter: nil, isDot: true, size: size)
                         .accessibilityHidden(true)
@@ -92,7 +93,7 @@ struct LetterGrid: View {
     }
 
     private func label(_ letter: Letter) -> String {
-        "\(String(letter.character)), \(letter.color.name)"
+        letter.isBlank ? "blanc" : "\(String(letter.character)), \(letter.color.name)"
     }
 }
 

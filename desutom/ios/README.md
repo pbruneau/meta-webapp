@@ -79,6 +79,9 @@ The look and behaviour follow sutom.nocle.fr, using the values of its
 - words are typed into the grid with a built-in AZERTY keyboard, whose keys take
   the color of their letter in the added words;
 - tapping a letter of the current row changes its color (blue, red, yellow);
+- the "." key types a blank, standing for an unknown letter. Unlike in the
+  reference game, a row with blanks can be added: a blank puts no constraint on
+  the suggestions, so that `M......` lists the words of 7 letters starting with M;
 - the first added word fixes the length of the game;
 - the letters marked red are shown on the current row, the first letter is filled
   in when typing, and a typed letter matching a found one starts red.
@@ -89,6 +92,7 @@ The fonts in `Desutom/Fonts` are Roboto and Roboto Mono, under the Apache Licens
 ## Differences from the web version
 
 - Words with a space, a hyphen, an apostrophe or a dot are not suggested, as the
-  keyboard cannot type them.
+  keyboard cannot type these characters in a word.
+- Unknown letters can be left blank with the "." key.
 - A stacked word can be deleted, and a header button starts a new game.
 - The number of suggestions is displayed.

@@ -30,13 +30,17 @@ struct KeyboardView: View {
         }
     }
 
-    /// Two empty places (the second one being the "." key of the reference,
-    /// which has no use here), six letters, delete, and a double width enter.
+    /// An empty place, the "." key, six letters, delete, and a double width enter.
     private var lastRow: some View {
         let unit = unitWidth(units: 11, keys: 10)
         return HStack(spacing: Self.spacing) {
             Color.clear.frame(width: unit, height: keyHeight)
-            Color.clear.frame(width: unit, height: keyHeight)
+            key(String(Letter.blank), size: 18, width: unit, fill: Theme.specialKey,
+                border: Theme.specialKey) {
+                type(Letter.blank)
+            }
+            .accessibilityLabel("Mettre un blanc")
+            .accessibilityIdentifier("key-blank")
             ForEach(Array("WXCVBN"), id: \.self) { letter in
                 letterKey(letter, width: unit)
             }
