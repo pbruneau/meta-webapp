@@ -11,3 +11,5 @@ authelia/notification.txt
 
 ddclient/*
 !ddclient/ddclient.conf.example
+
+.DS_Store
